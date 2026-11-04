@@ -12,6 +12,7 @@ Built from `game_tracker_spec.md`.
 - **Filters & sorting** — platform / source / status chips, risk toggles, sortable table
 - **Stats panel** — status & platform breakdowns, at-risk counts, completion rate
 - **Export / Import** — JSON backup & restore (with conflict resolution), CSV export, Steam library import via JSON paste
+- **"How did you get these?" review** — imported games wait in a check-box form (Bought / Gift / Bundle / Free / Prime / PS Plus…) before joining the library
 - **Keyboard shortcuts** — `N` add game, `/` focus search, `Esc` close
 - Mobile responsive (table collapses to cards)
 
@@ -38,7 +39,24 @@ Pushes to `main` auto-deploy to GitHub Pages via `.github/workflows/deploy.yml`.
 3. Open in your browser:
    `https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/?key=YOUR_KEY&steamid=YOUR_ID&include_appinfo=1&format=json`
 4. Copy the JSON and paste it into **Export / Import → Import from Steam**
+5. The games open in the **"How did you get these?"** review form: Steam doesn't say whether a game was bought, gifted or free, so tick the right answer (tick several to set many at once)
 
 (Direct in-app fetch is impossible: Steam's API does not send CORS headers.)
 
-PlayStation, Epic, GOG, Prime, and Nintendo have no public library APIs — manual entry only.
+PlayStation, Epic, GOG, Prime, and Nintendo have no public library APIs — use Bulk Paste, or a review file.
+
+## Review files
+
+A store sweep (e.g. reading your account pages) can hand games over as a review file, loaded with **Import JSON**:
+
+```json
+{
+  "type": "game-vault-review",
+  "items": [
+    { "title": "Rocket League", "platform": "Epic", "source": "epic_free", "sure": true, "reason": "$0 order", "dateAdded": "2020-09-23" },
+    { "title": "Hollow Knight", "platform": "Steam", "source": "gift", "sure": false, "reason": "Steam license: Gift/Guest Pass", "hoursPlayed": 31.2 }
+  ]
+}
+```
+
+`sure: false` items are listed first for you to check. Games already in the library (same platform and title) are skipped unless you keep them. The queue is saved on the device until you press **Add**.

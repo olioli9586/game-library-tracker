@@ -12,7 +12,12 @@ import {
   mergeById,
   parseBackup,
   parsePastedTitles,
-  planSteamImport,
+  REVIEW_TYPE,
+  matchReview,
+  mergeReview,
+  parseReviewFile,
+  reviewToGame,
+  steamToReview,
   shortcutAction,
   sanitizeGame,
   sanitizeSub,
@@ -87,6 +92,12 @@ describe("sourcesForPlatform", () => {
   it("offers PS Plus sources only on PlayStation", () => {
     expect(sourcesForPlatform("PS5")).toContain("ps_plus_catalog");
     expect(sourcesForPlatform("Steam")).not.toContain("ps_plus_catalog");
+  });
+
+  it("offers Gift and Bundle / Key where a store can deliver them", () => {
+    expect(sourcesForPlatform("Steam")).toEqual(expect.arrayContaining(["gift", "bundle"]));
+    expect(sourcesForPlatform("PS5")).toEqual(expect.arrayContaining(["gift", "bundle"]));
+    expect(sourcesForPlatform("Prime")).not.toContain("gift");
   });
 
   it("keeps the current source available when editing", () => {
@@ -263,35 +274,67 @@ describe("isSubDependent", () => {
   });
 });
 
-describe("planSteamImport", () => {
+describe("review queue", () => {
   const library = [
     { id: "1", title: "Hades", platform: "Steam", source: "purchased", status: "completed", dateAdded: "2024-01-01" },
     { id: "2", title: "Stardew Valley", platform: "NS1", source: "purchased", status: "playing", dateAdded: "2024-01-01" },
   ];
 
-  it("maps Steam games to backlog purchases with hours played", () => {
-    const { added, skipped } = planSteamImport([{ appid: 1, name: "Celeste", playtime_forever: 95 }], library);
-    expect(skipped).toBe(0);
-    expect(added).toHaveLength(1);
-    expect(added[0]).toMatchObject({ title: "Celeste", platform: "Steam", source: "purchased", status: "backlog", hoursPlayed: 1.6 });
+  it("turns Steam games into unconfirmed purchase guesses with hours played", () => {
+    const [item] = steamToReview([{ appid: 1, name: "Celeste", playtime_forever: 95 }]);
+    expect(item).toMatchObject({ title: "Celeste", platform: "Steam", source: "purchased", sure: false, hoursPlayed: 1.6 });
   });
 
-  it("skips titles already tracked on Steam, case-insensitively", () => {
-    const { added, skipped } = planSteamImport([{ name: "HADES" }], library);
-    expect(added).toHaveLength(0);
-    expect(skipped).toBe(1);
+  it("ignores Steam entries without a usable name", () => {
+    const items = steamToReview([{ appid: 1 }, { name: 42 }, null, { name: "  " }, { name: "Celeste", playtime_forever: 0 }]);
+    expect(items.map((i) => i.title)).toEqual(["Celeste"]);
+    expect(items[0]).not.toHaveProperty("hoursPlayed");
   });
 
-  it("still imports a Steam copy of a game owned on another platform", () => {
-    const { added } = planSteamImport([{ name: "Stardew Valley" }], library);
-    expect(added.map((g) => g.title)).toEqual(["Stardew Valley"]);
+  it("reads a review file and drops entries it can't use", () => {
+    const items = parseReviewFile({
+      type: REVIEW_TYPE,
+      items: [
+        { title: "Rocket League", platform: "Epic", source: "epic_free", sure: true, reason: "$0 order", dateAdded: "2020-09-23" },
+        { title: "No platform", source: "purchased" },
+        { title: "Bad platform", platform: "Xbox", source: "purchased" },
+        { title: "", platform: "PS5", source: "purchased" },
+      ],
+    });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ title: "Rocket League", platform: "Epic", source: "epic_free", sure: true, dateAdded: "2020-09-23" });
   });
 
-  it("ignores entries without a usable name and duplicates within the paste", () => {
-    const { added, skipped } = planSteamImport([{ appid: 1 }, { name: 42 }, null, { name: "Celeste" }, { name: "celeste" }], library);
-    expect(added.map((g) => g.title)).toEqual(["Celeste"]);
-    expect(skipped).toBe(1);
-    expect(added[0]).not.toHaveProperty("hoursPlayed");
+  it("does not trust a guess the platform can't have", () => {
+    const [item] = parseReviewFile({ type: REVIEW_TYPE, items: [{ title: "Celeste", platform: "Steam", source: "ps_plus_monthly", sure: true }] });
+    expect(item.source).toBe("purchased");
+    expect(item.sure).toBe(false);
+  });
+
+  it("only accepts files marked as review files", () => {
+    expect(parseReviewFile({ games: [] })).toBeNull();
+    expect(parseReviewFile([{ title: "Hades", platform: "Steam", source: "purchased" }])).toBeNull();
+  });
+
+  it("keeps the user's answers when the same game is imported again", () => {
+    const first = steamToReview([{ name: "Celeste" }]);
+    first[0].source = "gift";
+    const { list, added } = mergeReview(first, steamToReview([{ name: "CELESTE" }, { name: "Hades" }]));
+    expect(added).toBe(1);
+    expect(list.map((i) => [i.title, i.source])).toEqual([["Celeste", "gift"], ["Hades", "purchased"]]);
+  });
+
+  it("matches queued games to the library by platform and exact title", () => {
+    const queue = steamToReview([{ name: "HADES" }, { name: "Stardew Valley" }, { name: "Hades II" }]);
+    const m = matchReview(queue, library);
+    expect(m.get(queue[0].id).owned?.id).toBe("1");
+    expect(m.get(queue[1].id)).toEqual({ owned: null, elsewhere: ["NS1"] });
+    expect(m.get(queue[2].id)).toEqual({ owned: null, elsewhere: [] });
+  });
+
+  it("makes a backlog game from a confirmed item", () => {
+    const [item] = parseReviewFile({ type: REVIEW_TYPE, items: [{ title: "Control", platform: "GOG", source: "prime_gaming", notes: "Prime Gaming", dateAdded: "2023-05-01" }] });
+    expect(reviewToGame(item)).toMatchObject({ title: "Control", platform: "GOG", source: "prime_gaming", status: "backlog", notes: "Prime Gaming", dateAdded: "2023-05-01" });
   });
 });
 

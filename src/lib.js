@@ -5,6 +5,8 @@ export const PLATFORMS = ["NS1", "NS2", "PS4", "PS5", "Steam", "Epic", "GOG", "P
 export const SOURCES = {
   purchased: { label: "Purchased", permanent: true },
   physical: { label: "Physical", permanent: true },
+  gift: { label: "Gift", permanent: true },
+  bundle: { label: "Bundle / Key", permanent: true },
   free: { label: "Free / Giveaway", permanent: true },
   epic_free: { label: "Epic Free", permanent: true },
   prime_gaming: { label: "Prime Gaming (Claimed)", permanent: true },
@@ -86,20 +88,20 @@ export function sourcesForPlatform(platform, current) {
   switch (platform) {
     case "NS1":
     case "NS2":
-      list = ["purchased", "physical", "free", "nintendo_online"];
+      list = ["purchased", "physical", "gift", "bundle", "free", "nintendo_online"];
       break;
     case "PS4":
     case "PS5":
-      list = ["purchased", "physical", "free", "ps_plus_monthly", "ps_plus_catalog"];
+      list = ["purchased", "physical", "gift", "bundle", "free", "ps_plus_monthly", "ps_plus_catalog"];
       break;
     case "Steam":
-      list = ["purchased", "free", "prime_gaming", "game_pass"];
+      list = ["purchased", "gift", "bundle", "free", "prime_gaming", "game_pass"];
       break;
     case "Epic":
-      list = ["purchased", "epic_free", "free", "prime_gaming"];
+      list = ["purchased", "epic_free", "bundle", "free", "prime_gaming"];
       break;
     case "GOG":
-      list = ["purchased", "free", "prime_gaming"];
+      list = ["purchased", "gift", "bundle", "free", "prime_gaming"];
       break;
     case "Prime":
       list = ["prime_gaming", "prime_gaming_catalog", "free"];
@@ -220,34 +222,110 @@ export function mergeById(existing, incoming, overwrite) {
   return { list: [...byId.values()], added };
 }
 
-// Map a Steam GetOwnedGames `games` list to new library entries. Only titles
-// already tracked on Steam are skipped: owning a game on another platform is
-// a separate copy and should still be recorded.
-export function planSteamImport(list, games) {
-  const existing = new Set(games.filter((g) => g.platform === "Steam").map((g) => g.title.toLowerCase()));
-  const added = [];
-  let skipped = 0;
-  for (const item of list) {
-    const name = typeof item?.name === "string" ? item.name.trim() : "";
-    if (!name) continue;
-    if (existing.has(name.toLowerCase())) {
-      skipped++;
-      continue;
-    }
-    const g = {
-      id: crypto.randomUUID(),
-      title: name,
+/* Review queue: imported games wait here until the user confirms how each one
+   was acquired. A store sweep hands them over as a review file:
+   { type: "game-vault-review", items: [{ title, platform, source, sure, reason, ... }] } */
+
+export const REVIEW_TYPE = "game-vault-review";
+
+const reviewKey = (x) => `${x.platform}|${norm(x.title)}`;
+
+// `sure` is only kept when the guessed source is one the platform offers;
+// otherwise the guess falls back to the platform's first source, unconfirmed.
+export function sanitizeReviewItem(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const title = typeof raw.title === "string" ? raw.title.trim() : "";
+  if (!title || !norm(title) || !PLATFORMS.includes(raw.platform)) return null;
+  const options = sourcesForPlatform(raw.platform, null);
+  const valid = options.includes(raw.source);
+  const item = {
+    id: typeof raw.id === "string" && raw.id ? raw.id : crypto.randomUUID(),
+    title,
+    platform: raw.platform,
+    source: valid ? raw.source : options[0],
+    sure: valid && raw.sure === true,
+    reason: typeof raw.reason === "string" ? raw.reason.trim().slice(0, 160) : "",
+  };
+  if (typeof raw.hoursPlayed === "number" && raw.hoursPlayed > 0) item.hoursPlayed = Math.round(raw.hoursPlayed * 10) / 10;
+  if (typeof raw.notes === "string" && raw.notes.trim()) item.notes = raw.notes.trim();
+  if (typeof raw.dateAdded === "string" && /^\d{4}-\d{2}-\d{2}$/.test(raw.dateAdded)) item.dateAdded = raw.dateAdded;
+  if (typeof raw.skip === "boolean") item.skip = raw.skip;
+  if (raw.picked === true) item.picked = true;
+  return item;
+}
+
+export function parseReviewFile(data) {
+  if (data?.type !== REVIEW_TYPE || !Array.isArray(data.items)) return null;
+  return data.items.map(sanitizeReviewItem).filter(Boolean);
+}
+
+// Steam's GetOwnedGames list says nothing about how a game was acquired, so
+// every entry is an unconfirmed "Purchased" guess for the user to check.
+export function steamToReview(list) {
+  const out = [];
+  for (const g of list) {
+    const item = sanitizeReviewItem({
+      title: typeof g?.name === "string" ? g.name : "",
       platform: "Steam",
       source: "purchased",
-      status: "backlog",
-      dateAdded: todayISO(),
-    };
-    const mins = item.playtime_forever;
-    if (typeof mins === "number" && mins > 0) g.hoursPlayed = Math.round((mins / 60) * 10) / 10;
-    existing.add(name.toLowerCase());
-    added.push(g);
+      reason: "Steam doesn't say how you got it",
+      hoursPlayed: typeof g?.playtime_forever === "number" ? g.playtime_forever / 60 : undefined,
+    });
+    if (item) out.push(item);
   }
-  return { added, skipped };
+  return out;
+}
+
+// Add incoming items to the queue. An item already queued (same platform and
+// title) keeps the user's answers rather than being reset by a second import.
+export function mergeReview(queue, incoming) {
+  const seen = new Set(queue.map(reviewKey));
+  const list = [...queue];
+  let added = 0;
+  for (const item of incoming) {
+    const k = reviewKey(item);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    list.push(item);
+    added++;
+  }
+  return { list, added };
+}
+
+// For each queued item: the library game it already is (same platform and
+// title), and the other platforms that title is owned on. Exact titles only,
+// so "Portal" is not mistaken for "Portal 2" and quietly skipped.
+export function matchReview(queue, games) {
+  const byTitle = new Map();
+  for (const g of games) {
+    const k = norm(g.title);
+    if (!k) continue;
+    if (!byTitle.has(k)) byTitle.set(k, []);
+    byTitle.get(k).push(g);
+  }
+  const m = new Map();
+  for (const item of queue) {
+    const same = byTitle.get(norm(item.title)) ?? [];
+    m.set(item.id, {
+      owned: same.find((g) => g.platform === item.platform) ?? null,
+      elsewhere: [...new Set(same.filter((g) => g.platform !== item.platform).map((g) => g.platform))],
+    });
+  }
+  return m;
+}
+
+export function reviewToGame(item) {
+  const g = {
+    id: crypto.randomUUID(),
+    title: item.title,
+    platform: item.platform,
+    source: item.source,
+    status: "backlog",
+    dateAdded: item.dateAdded ?? todayISO(),
+  };
+  if (item.hoursPlayed !== undefined) g.hoursPlayed = item.hoursPlayed;
+  if (item.notes) g.notes = item.notes;
+  return g;
 }
 
 // Global keyboard shortcuts: Esc closes, "/" focuses search, N adds a game.

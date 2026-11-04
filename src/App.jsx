@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as sync from "./sync.js";
 import {
   PLATFORMS, SOURCES, STATUSES, SUB_SOURCES, isSubDependent, todayISO, fuzzyMatch, matchesQuery,
   sourcesForPlatform, parsePastedTitles, gamesToCSV, daysBetween, addMonths, sanitizeSub,
-  planSteamImport, shortcutAction, findDuplicates, parseBackup, mergeById,
+  shortcutAction, findDuplicates, parseBackup, mergeById, norm,
+  parseReviewFile, steamToReview, mergeReview, matchReview, reviewToGame, sanitizeReviewItem,
 } from "./lib.js";
 
 /* ------------------------------------------------------------------ */
@@ -12,6 +13,7 @@ import {
 
 const STORAGE_KEY = "game_library_v2";
 const SUBS_KEY = "game_subscriptions_v1";
+const REVIEW_KEY = "game_review_v1";
 
 const PLATFORM_COLORS = {
   NS1: "#E60012",
@@ -645,12 +647,11 @@ function BulkPastePanel({ games, onImport, toast }) {
   );
 }
 
-function ExportImportModal({ games, subs, syncState, setSyncState, onPulled, onConflict, onSynced, onClose, onImportParsed, onSteamImport, toast }) {
+function ExportImportModal({ games, subs, syncState, setSyncState, onPulled, onConflict, onSynced, onClose, onImportParsed, onReviewImport, toast }) {
   const fileRef = useRef(null);
   const [bulkOpen, setBulkOpen] = useState(false);
   const [steamOpen, setSteamOpen] = useState(false);
   const [steamText, setSteamText] = useState("");
-  const [steamResult, setSteamResult] = useState(null);
 
   const exportJSON = () => {
     downloadFile(`game_library_${todayISO()}.json`, JSON.stringify(sync.buildPayload(games, subs), null, 2), "application/json");
@@ -665,12 +666,18 @@ function ExportImportModal({ games, subs, syncState, setSyncState, onPulled, onC
     e.target.value = "";
     if (!file) return;
     try {
-      const text = await file.text();
-      const backup = parseBackup(JSON.parse(text));
+      const data = JSON.parse(await file.text());
+      const review = parseReviewFile(data);
+      if (review) {
+        if (review.length === 0) throw new Error("no valid entries");
+        onReviewImport(review);
+        return;
+      }
+      const backup = parseBackup(data);
       if (!backup || backup.games.length + backup.subs.length === 0) throw new Error("no valid entries");
       onImportParsed(backup.games, backup.subs);
     } catch {
-      toast("Could not read that file — expected a JSON backup exported from this app.", "error");
+      toast("Could not read that file — expected a JSON backup or review file for this app.", "error");
     }
   };
 
@@ -679,11 +686,10 @@ function ExportImportModal({ games, subs, syncState, setSyncState, onPulled, onC
       const data = JSON.parse(steamText);
       const list = data?.response?.games;
       if (!Array.isArray(list)) throw new Error("bad shape");
-      const result = onSteamImport(list);
-      setSteamResult(result);
-      setSteamText("");
+      const items = steamToReview(list);
+      if (items.length === 0) throw new Error("no games");
+      onReviewImport(items);
     } catch {
-      setSteamResult(null);
       toast("Invalid Steam JSON. Paste the full response from the GetOwnedGames API URL.", "error");
     }
   };
@@ -720,7 +726,7 @@ function ExportImportModal({ games, subs, syncState, setSyncState, onPulled, onC
           </button>
           <button onClick={() => fileRef.current?.click()} className={btn}>
             <div className="font-semibold text-ink text-sm">Import JSON</div>
-            <div className="text-xs text-fade mt-0.5">Restore a previous export</div>
+            <div className="text-xs text-fade mt-0.5">Restore a backup, or load a review file</div>
           </button>
           <button onClick={() => { setSteamOpen((v) => !v); setBulkOpen(false); }} className={btn}>
             <div className="font-semibold text-ink text-sm">Import from Steam</div>
@@ -756,18 +762,14 @@ function ExportImportModal({ games, subs, syncState, setSyncState, onPulled, onC
               disabled={!steamText.trim()}
               className="mt-2 px-4 py-2 rounded-lg text-sm font-semibold bg-wood hover:bg-wood-dark disabled:opacity-40 disabled:cursor-not-allowed text-cream transition-colors"
             >
-              Parse &amp; Import
+              Check &amp; Review
             </button>
-            {steamResult && (
-              <p className="mt-2 text-sm text-sage">
-                {steamResult.added} games added, {steamResult.skipped} skipped (already tracked on Steam).
-              </p>
-            )}
           </div>
         )}
 
         <p className="mt-5 text-xs text-faint leading-relaxed">
           PlayStation, Epic, GOG, Prime and Nintendo have no public library APIs — use Bulk Paste Import above to bring them in from their account pages.
+          A review file from a store sweep goes in through Import JSON and opens the "how did you get it" form.
         </p>
 
         <div className="mt-4 flex justify-end">
@@ -775,6 +777,255 @@ function ExportImportModal({ games, subs, syncState, setSyncState, onPulled, onC
             Close
           </button>
         </div>
+      </div>
+    </Modal>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Review imported games                                                */
+/* ------------------------------------------------------------------ */
+
+function SourceChip({ source, active, onClick }) {
+  const sub = SUB_SOURCES.includes(source);
+  const on = sub ? "bg-honey text-cream border-honey" : "bg-wood text-cream border-wood";
+  const off = sub
+    ? "bg-cream text-honey border-honey/35 hover:bg-honey/10"
+    : "bg-cream text-fade border-line hover:border-wood/50 hover:text-ink";
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={active}
+      className={`text-xs font-semibold px-2.5 py-1 rounded-full border transition-colors whitespace-nowrap ${active ? on : off}`}
+    >
+      {SOURCES[source]?.label ?? source}
+    </button>
+  );
+}
+
+// Memoised: a Steam sweep can queue a thousand rows, and one tap should only
+// re-render the row it changed.
+const ReviewRow = memo(function ReviewRow({ item, skipped, selected, match, onPick, onSelect, onSkip }) {
+  const options = sourcesForPlatform(item.platform, null);
+  const meta = [
+    match?.owned ? `Already in your library as ${SOURCES[match.owned.source]?.label ?? match.owned.source}` : null,
+    item.reason || null,
+    item.hoursPlayed ? `${item.hoursPlayed} h played` : null,
+  ].filter(Boolean);
+  return (
+    <div className={`flex items-start gap-3 px-3 py-2.5 ${selected ? "bg-wood/5" : ""}`}>
+      <input
+        type="checkbox"
+        checked={selected}
+        onChange={() => onSelect(item.id)}
+        aria-label={`Select ${item.title}`}
+        className="accent-[#7a5230] w-4 h-4 mt-1 shrink-0"
+      />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-start gap-2">
+          <div className={`flex flex-wrap items-center gap-1.5 min-w-0 ${skipped ? "opacity-50" : ""}`}>
+            <span className={`text-sm font-medium text-ink ${skipped ? "line-through decoration-faint" : ""}`}>{item.title}</span>
+            <PlatformBadge platform={item.platform} />
+            {match?.elsewhere.length > 0 && (
+              <span className="text-[10px] text-faint uppercase tracking-wider">also on {match.elsewhere.join(", ")}</span>
+            )}
+            {item.picked && !skipped && <span className="text-sage text-xs font-bold" title="You checked this">✓</span>}
+          </div>
+          <button
+            type="button"
+            onClick={() => onSkip(item.id, !skipped)}
+            className={`ml-auto text-xs font-semibold px-2.5 py-1 rounded-full border shrink-0 transition-colors ${
+              skipped ? "border-sage/40 text-sage hover:bg-sage/10" : "border-line text-fade hover:border-clay/40 hover:text-clay"
+            }`}
+          >
+            {skipped ? "Keep" : "Skip"}
+          </button>
+        </div>
+        <div className={skipped ? "opacity-50" : ""}>
+          {meta.length > 0 && <div className="text-xs text-fade mt-0.5">{meta.join(" · ")}</div>}
+          <div className="flex flex-wrap gap-1 mt-1.5">
+            {options.map((s) => (
+              <SourceChip key={s} source={s} active={item.source === s} onClick={() => onPick(item.id, s)} />
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+function ReviewModal({ queue, games, onUpdate, onFinish, onClose }) {
+  const [selected, setSelected] = useState(() => new Set());
+  const [find, setFind] = useState("");
+  const [platform, setPlatform] = useState(null);
+  const matches = useMemo(() => matchReview(queue, games), [queue, games]);
+  const [open, setOpen] = useState(() => ({
+    check: true,
+    sure: !queue.some((i) => !i.sure && !matches.get(i.id)?.owned),
+    owned: false,
+  }));
+
+  const isSkipped = (i) => i.skip ?? !!matches.get(i.id)?.owned;
+  const platforms = PLATFORMS.filter((p) => queue.some((i) => i.platform === p));
+
+  const visible = useMemo(() => {
+    const q = norm(find);
+    return queue.filter((i) => (!platform || i.platform === platform) && (!q || norm(i.title).includes(q)));
+  }, [queue, find, platform]);
+
+  const groups = [
+    { id: "check", title: "Please check how you got these", items: visible.filter((i) => !matches.get(i.id)?.owned && !i.sure) },
+    { id: "sure", title: "These look right", items: visible.filter((i) => !matches.get(i.id)?.owned && i.sure) },
+    { id: "owned", title: "Already in your library — skipped unless you keep them", items: visible.filter((i) => matches.get(i.id)?.owned) },
+  ];
+
+  const pick = useCallback((id, source) => onUpdate(new Set([id]), (i) => ({ ...i, source, picked: true, skip: false })), [onUpdate]);
+  const skip = useCallback((id, value) => onUpdate(new Set([id]), (i) => ({ ...i, skip: value })), [onUpdate]);
+  const toggle = useCallback((id) => {
+    setSelected((sel) => {
+      const next = new Set(sel);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+  const toggleGroup = (items) => {
+    setSelected((sel) => {
+      const all = items.every((i) => sel.has(i.id));
+      const next = new Set(sel);
+      for (const i of items) {
+        if (all) next.delete(i.id);
+        else next.add(i.id);
+      }
+      return next;
+    });
+  };
+
+  // Selection may span platforms: offer every source any selected game can
+  // have, and only set it on the games whose platform offers it.
+  const selectedItems = queue.filter((i) => selected.has(i.id));
+  const bulkSources = Object.keys(SOURCES).filter((s) => selectedItems.some((i) => sourcesForPlatform(i.platform, null).includes(s)));
+  const applyBulk = (source) => {
+    onUpdate(selected, (i) => (sourcesForPlatform(i.platform, null).includes(source) ? { ...i, source, picked: true, skip: false } : i));
+    setSelected(new Set());
+  };
+  const skipBulk = (value) => {
+    onUpdate(selected, (i) => ({ ...i, skip: value }));
+    setSelected(new Set());
+  };
+
+  const keep = queue.filter((i) => !isSkipped(i));
+  const unchecked = keep.filter((i) => !i.sure && !i.picked).length;
+  const field = "bg-cream border border-line rounded-lg px-3 py-2 text-ink text-sm focus:outline-none focus:border-wood";
+
+  return (
+    <Modal onClose={onClose} wide>
+      <div className="px-4 sm:px-6 pt-5 sm:pt-6">
+        <h2 className="font-display text-2xl font-semibold text-ink mb-1">How did you get these?</h2>
+        <p className="text-sm text-fade leading-relaxed">
+          {queue.length} imported game{queue.length === 1 ? "" : "s"}. Each one has a best guess picked already — the unsure ones are at the top.
+          Tap how you got it, or tick several boxes on the left to set them all at once.
+        </p>
+      </div>
+
+      <div className="sticky top-0 z-10 bg-cream/95 backdrop-blur-sm border-b border-line px-4 sm:px-6 py-3 mt-3 space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <input value={find} onChange={(e) => setFind(e.target.value)} placeholder="Find a game…" className={`${field} flex-1 min-w-[10rem] py-1.5`} />
+          {platforms.length > 1 && (
+            <div className="flex flex-wrap gap-1">
+              {[null, ...platforms].map((p) => (
+                <button
+                  key={p ?? "all"}
+                  type="button"
+                  onClick={() => setPlatform(p)}
+                  className={`text-xs font-semibold px-2.5 py-1 rounded-full border transition-colors ${
+                    platform === p ? "bg-wood text-cream border-wood" : "bg-cream text-fade border-line hover:text-ink"
+                  }`}
+                >
+                  {p ?? "All"}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        {selected.size > 0 && (
+          <div className="anim-rise flex flex-wrap items-center gap-1.5 bg-card border border-wood/30 rounded-xl px-3 py-2">
+            <span className="text-xs font-bold text-ink mr-1">{selected.size} ticked — set to:</span>
+            {bulkSources.map((s) => (
+              <SourceChip key={s} source={s} active={false} onClick={() => applyBulk(s)} />
+            ))}
+            <span className="mx-1 h-4 w-px bg-line" />
+            <button type="button" onClick={() => skipBulk(true)} className="text-xs font-semibold px-2.5 py-1 rounded-full border border-line text-fade hover:text-clay hover:border-clay/40">
+              Skip
+            </button>
+            <button type="button" onClick={() => skipBulk(false)} className="text-xs font-semibold px-2.5 py-1 rounded-full border border-line text-fade hover:text-sage hover:border-sage/40">
+              Keep
+            </button>
+            <button type="button" onClick={() => setSelected(new Set())} className="text-xs font-semibold text-faint hover:text-ink ml-auto">
+              Untick all
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="px-4 sm:px-6 py-4 space-y-4">
+        {groups.map((g) => {
+          if (g.items.length === 0) return null;
+          const allTicked = g.items.every((i) => selected.has(i.id));
+          return (
+            <section key={g.id} className="border border-line rounded-xl overflow-hidden bg-cream">
+              <div className="flex items-center gap-3 px-3 py-2 bg-card border-b border-line">
+                <input
+                  type="checkbox"
+                  checked={allTicked}
+                  onChange={() => toggleGroup(g.items)}
+                  aria-label={`Tick all in "${g.title}"`}
+                  className="accent-[#7a5230] w-4 h-4 shrink-0"
+                />
+                <button
+                  type="button"
+                  onClick={() => setOpen((o) => ({ ...o, [g.id]: !o[g.id] }))}
+                  className="flex-1 flex items-center justify-between gap-2 text-left"
+                >
+                  <span className="text-sm font-semibold text-ink">
+                    {g.title} <span className="font-mono text-faint font-normal">({g.items.length})</span>
+                  </span>
+                  <span className="text-faint text-xs">{open[g.id] ? "Hide" : "Show"}</span>
+                </button>
+              </div>
+              {open[g.id] && (
+                <div className="divide-y divide-line/60">
+                  {g.items.map((i) => (
+                    <ReviewRow
+                      key={i.id}
+                      item={i}
+                      skipped={isSkipped(i)}
+                      selected={selected.has(i.id)}
+                      match={matches.get(i.id)}
+                      onPick={pick}
+                      onSelect={toggle}
+                      onSkip={skip}
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
+          );
+        })}
+        {visible.length === 0 && <p className="text-sm text-fade text-center py-8">No games match.</p>}
+      </div>
+
+      <div className="sticky bottom-0 bg-cream/95 backdrop-blur-sm border-t border-line px-4 sm:px-6 py-3 rounded-b-2xl flex flex-wrap items-center justify-end gap-2">
+        {unchecked > 0 && (
+          <span className="text-xs text-fade mr-auto">{unchecked} not checked yet — they'll be added with the guess shown.</span>
+        )}
+        <button onClick={onClose} className="px-4 py-2 rounded-lg text-sm font-semibold text-fade hover:bg-line/50 hover:text-ink transition-colors">
+          Finish Later
+        </button>
+        <button onClick={() => onFinish(keep)} className="px-4 py-2 rounded-lg text-sm font-semibold bg-wood hover:bg-wood-dark text-cream transition-colors">
+          {keep.length > 0 ? `Add ${keep.length} Game${keep.length === 1 ? "" : "s"}` : "Done — Add Nothing"}
+        </button>
       </div>
     </Modal>
   );
@@ -1445,6 +1696,9 @@ const TABS = [
 export default function App() {
   const [games, setGames] = useState(null); // null = not loaded yet
   const [subs, setSubs] = useState([]);
+  // Imported games waiting for the user to confirm how each was acquired.
+  // Kept on this device only; they reach the cloud once added to the library.
+  const [reviewQueue, setReviewQueue] = useState([]);
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState("all");
   const [filters, setFilters] = useState({ platforms: [], sources: [], statuses: [], subRisk: false, leavingSoon: false });
@@ -1492,7 +1746,21 @@ export default function App() {
     } catch {
       setSubs([]);
     }
+    try {
+      const parsed = JSON.parse(localStorage.getItem(REVIEW_KEY) ?? "[]");
+      setReviewQueue(Array.isArray(parsed) ? parsed.map(sanitizeReviewItem).filter(Boolean) : []);
+    } catch {
+      setReviewQueue([]);
+    }
   }, [toast]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(REVIEW_KEY, JSON.stringify(reviewQueue));
+    } catch {
+      /* ignore */
+    }
+  }, [reviewQueue]);
 
   useEffect(() => {
     try {
@@ -1661,11 +1929,12 @@ export default function App() {
   // overwriting each other's edits in localStorage
   useEffect(() => {
     const onStorage = (e) => {
-      if (e.key !== STORAGE_KEY && e.key !== SUBS_KEY) return;
+      if (e.key !== STORAGE_KEY && e.key !== SUBS_KEY && e.key !== REVIEW_KEY) return;
       try {
         const parsed = JSON.parse(e.newValue);
         if (!Array.isArray(parsed)) return;
         if (e.key === STORAGE_KEY) setGames(parsed);
+        else if (e.key === REVIEW_KEY) setReviewQueue(parsed.map(sanitizeReviewItem).filter(Boolean));
         else setSubs(parsed.map(sanitizeSub).filter(Boolean));
       } catch {
         /* ignore */
@@ -1792,11 +2061,25 @@ export default function App() {
     toast(`"${s.name}" renewed — now ends ${next.endDate}.`, "success");
   };
 
-  const handleSteamImport = (list) => {
-    const { added, skipped } = planSteamImport(list, games);
+  const queueReview = (items) => {
+    const { list, added } = mergeReview(reviewQueue, items);
+    setReviewQueue(list);
+    setModal({ type: "review" });
+    // The form itself shows the count; a toast would cover its buttons on a phone
+    if (added === 0) toast("These games are already waiting for review.", "info");
+  };
+
+  const updateReview = useCallback((ids, fn) => {
+    setReviewQueue((q) => q.map((i) => (ids.has(i.id) ? fn(i) : i)));
+  }, []);
+
+  const finishReview = (keep) => {
+    const added = keep.map(reviewToGame);
     if (added.length > 0) setGames((gs) => [...gs, ...added]);
-    toast(`Steam import: ${added.length} added, ${skipped} skipped.`, "success");
-    return { added: added.length, skipped };
+    const skipped = reviewQueue.length - keep.length;
+    setReviewQueue([]);
+    setModal(null);
+    toast(`Added ${added.length} game${added.length === 1 ? "" : "s"}${skipped > 0 ? `, skipped ${skipped}` : ""}.`, "success");
   };
 
   /* ---- derived lists ---- */
@@ -1966,6 +2249,18 @@ export default function App() {
           )}
         </div>
 
+        {reviewQueue.length > 0 && (
+          <button
+            onClick={() => setModal({ type: "review" })}
+            className="anim-rise w-full mb-4 flex items-center justify-between gap-3 rounded-xl border border-honey/40 bg-honey/10 hover:bg-honey/15 px-4 py-3 text-left transition-colors"
+          >
+            <span className="text-sm font-semibold text-honey">
+              {reviewQueue.length} imported game{reviewQueue.length === 1 ? " is" : "s are"} waiting for you to check how you got {reviewQueue.length === 1 ? "it" : "them"}
+            </span>
+            <span className="shrink-0 text-xs font-semibold px-3 py-1.5 rounded-full bg-wood text-cream">Review</span>
+          </button>
+        )}
+
         {/* Tabs */}
         <nav className="flex gap-1.5 mb-4 overflow-x-auto pb-1 anim-rise" style={{ animationDelay: "100ms" }}>
           {TABS.map((t) => (
@@ -2124,8 +2419,17 @@ export default function App() {
           onSynced={markSynced}
           onClose={() => setModal(null)}
           onImportParsed={handleImportParsed}
-          onSteamImport={handleSteamImport}
+          onReviewImport={queueReview}
           toast={toast}
+        />
+      )}
+      {modal?.type === "review" && reviewQueue.length > 0 && (
+        <ReviewModal
+          queue={reviewQueue}
+          games={games}
+          onUpdate={updateReview}
+          onFinish={finishReview}
+          onClose={() => setModal(null)}
         />
       )}
       {modal?.type === "sub-add" && (
