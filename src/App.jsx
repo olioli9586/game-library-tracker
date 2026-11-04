@@ -135,13 +135,15 @@ function QuickActionButton({ onClick, children, tone = "wood" }) {
 function Modal({ onClose, children, wide }) {
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-ink/40 backdrop-blur-sm p-3 sm:p-6 overflow-y-auto"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-ink/40 backdrop-blur-sm p-3 sm:p-6 overflow-y-auto"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
+      {/* my-auto rather than items-center: a dialog taller than the screen must
+          overflow downwards, or its top is pushed out of reach of scrolling */}
       <div
-        className={`anim-pop w-full ${wide ? "max-w-2xl" : "max-w-lg"} bg-cream border border-line rounded-2xl shadow-2xl shadow-wood-dark/30 my-6`}
+        className={`anim-pop w-full ${wide ? "max-w-2xl" : "max-w-lg"} bg-cream border border-line rounded-2xl shadow-2xl shadow-wood-dark/30 my-6 sm:my-auto`}
         role="dialog"
         aria-modal="true"
       >
