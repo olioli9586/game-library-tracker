@@ -13,6 +13,7 @@ import {
   parseBackup,
   parsePastedTitles,
   REVIEW_TYPE,
+  applyReview,
   matchReview,
   mergeReview,
   parseReviewFile,
@@ -330,6 +331,46 @@ describe("review queue", () => {
     expect(m.get(queue[0].id).owned?.id).toBe("1");
     expect(m.get(queue[1].id)).toEqual({ owned: null, elsewhere: ["NS1"] });
     expect(m.get(queue[2].id)).toEqual({ owned: null, elsewhere: [] });
+  });
+
+  it("keeps a chosen status and ignores unknown ones", () => {
+    const items = parseReviewFile({ type: REVIEW_TYPE, items: [
+      { title: "Hades", platform: "Steam", source: "purchased", status: "completed" },
+      { title: "Celeste", platform: "Steam", source: "purchased", status: "beaten" },
+    ] });
+    expect(items[0].status).toBe("completed");
+    expect(items[1]).not.toHaveProperty("status");
+    expect(reviewToGame(items[0]).status).toBe("completed");
+    expect(reviewToGame(items[1]).status).toBe("backlog");
+  });
+
+  it("adds new games, updates owned ones in place and never duplicates them", () => {
+    const owned = [
+      { id: "1", title: "Hades", platform: "Steam", source: "purchased", status: "completed", completedDate: "2024-02-01", hoursPlayed: 40, dateAdded: "2024-01-01" },
+      { id: "2", title: "Celeste", platform: "Steam", source: "purchased", status: "backlog", dateAdded: "2024-01-01" },
+    ];
+    const queue = steamToReview([
+      { name: "Hades", playtime_forever: 60 },
+      { name: "CELESTE", playtime_forever: 300 },
+      { name: "Moonlighter" },
+    ]);
+    queue[1] = { ...queue[1], source: "free", skip: false }; // the user changed an owned game
+    const { games, added, updated, skipped } = applyReview(queue, owned);
+    expect([added, updated, skipped]).toEqual([1, 1, 1]);
+    expect(games).toHaveLength(3);
+    expect(games[0]).toEqual(owned[0]);
+    expect(games[1]).toMatchObject({ id: "2", title: "Celeste", source: "free", status: "backlog", hoursPlayed: 5 });
+    expect(games[2]).toMatchObject({ title: "Moonlighter", source: "purchased", status: "backlog" });
+  });
+
+  it("only changes an owned game's status when one was chosen", () => {
+    const owned = [{ id: "1", title: "Hades", platform: "Steam", source: "purchased", status: "completed", completedDate: "2024-02-01", hoursPlayed: 40, dateAdded: "2024-01-01" }];
+    const [item] = steamToReview([{ name: "Hades", playtime_forever: 60 }]);
+    const kept = applyReview([{ ...item, skip: false }], owned).games[0];
+    expect(kept).toMatchObject({ status: "completed", completedDate: "2024-02-01", hoursPlayed: 40 });
+    const dropped = applyReview([{ ...item, skip: false, status: "dropped" }], owned).games[0];
+    expect(dropped.status).toBe("dropped");
+    expect(dropped).not.toHaveProperty("completedDate");
   });
 
   it("makes a backlog game from a confirmed item", () => {

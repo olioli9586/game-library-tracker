@@ -4,7 +4,7 @@ import {
   PLATFORMS, SOURCES, STATUSES, SUB_SOURCES, isSubDependent, todayISO, fuzzyMatch, matchesQuery,
   sourcesForPlatform, parsePastedTitles, gamesToCSV, daysBetween, addMonths, sanitizeSub,
   shortcutAction, findDuplicates, parseBackup, mergeById, norm,
-  parseReviewFile, steamToReview, mergeReview, matchReview, reviewToGame, sanitizeReviewItem,
+  parseReviewFile, steamToReview, mergeReview, matchReview, applyReview, sanitizeReviewItem,
 } from "./lib.js";
 
 /* ------------------------------------------------------------------ */
@@ -808,10 +808,11 @@ function SourceChip({ source, active, onClick }) {
 
 // Memoised: a Steam sweep can queue a thousand rows, and one tap should only
 // re-render the row it changed.
-const ReviewRow = memo(function ReviewRow({ item, skipped, selected, match, onPick, onSelect, onSkip }) {
+const ReviewRow = memo(function ReviewRow({ item, skipped, selected, match, onPick, onSelect, onSkip, onStatus }) {
   const options = sourcesForPlatform(item.platform, null);
+  const owned = match?.owned;
   const meta = [
-    match?.owned ? `Already in your library as ${SOURCES[match.owned.source]?.label ?? match.owned.source}` : null,
+    owned ? `In your library as ${SOURCES[owned.source]?.label ?? owned.source}, ${STATUSES[owned.status]?.label ?? owned.status}` : null,
     item.reason || null,
     item.hoursPlayed ? `${item.hoursPlayed} h played` : null,
   ].filter(Boolean);
@@ -834,14 +835,22 @@ const ReviewRow = memo(function ReviewRow({ item, skipped, selected, match, onPi
             )}
             {item.picked && !skipped && <span className="text-sage text-xs font-bold" title="You checked this">✓</span>}
           </div>
+          <select
+            value={item.status ?? owned?.status ?? "backlog"}
+            onChange={(e) => onStatus(item.id, e.target.value)}
+            aria-label={`Status of ${item.title}`}
+            className={`ml-auto shrink-0 text-xs font-semibold bg-cream border border-line rounded-full pl-2 pr-1 py-1 text-fade focus:outline-none focus:border-wood ${skipped ? "opacity-50" : ""}`}
+          >
+            {Object.entries(STATUSES).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+          </select>
           <button
             type="button"
             onClick={() => onSkip(item.id, !skipped)}
-            className={`ml-auto text-xs font-semibold px-2.5 py-1 rounded-full border shrink-0 transition-colors ${
+            className={`shrink-0 text-xs font-semibold px-2.5 py-1 rounded-full border transition-colors ${
               skipped ? "border-sage/40 text-sage hover:bg-sage/10" : "border-line text-fade hover:border-clay/40 hover:text-clay"
             }`}
           >
-            {skipped ? "Keep" : "Skip"}
+            {owned ? (skipped ? "Update" : "Leave as is") : skipped ? "Keep" : "Skip"}
           </button>
         </div>
         <div className={skipped ? "opacity-50" : ""}>
@@ -879,11 +888,12 @@ function ReviewModal({ queue, games, onUpdate, onFinish, onClose }) {
   const groups = [
     { id: "check", title: "Please check how you got these", items: visible.filter((i) => !matches.get(i.id)?.owned && !i.sure) },
     { id: "sure", title: "These look right", items: visible.filter((i) => !matches.get(i.id)?.owned && i.sure) },
-    { id: "owned", title: "Already in your library — skipped unless you keep them", items: visible.filter((i) => matches.get(i.id)?.owned) },
+    { id: "owned", title: "Already in your library — left as they are unless you change them", items: visible.filter((i) => matches.get(i.id)?.owned) },
   ];
 
   const pick = useCallback((id, source) => onUpdate(new Set([id]), (i) => ({ ...i, source, picked: true, skip: false })), [onUpdate]);
   const skip = useCallback((id, value) => onUpdate(new Set([id]), (i) => ({ ...i, skip: value })), [onUpdate]);
+  const setStatus = useCallback((id, status) => onUpdate(new Set([id]), (i) => ({ ...i, status, skip: false })), [onUpdate]);
   const toggle = useCallback((id) => {
     setSelected((sel) => {
       const next = new Set(sel);
@@ -916,9 +926,15 @@ function ReviewModal({ queue, games, onUpdate, onFinish, onClose }) {
     onUpdate(selected, (i) => ({ ...i, skip: value }));
     setSelected(new Set());
   };
+  const statusBulk = (status) => {
+    onUpdate(selected, (i) => ({ ...i, status, skip: false }));
+    setSelected(new Set());
+  };
 
   const keep = queue.filter((i) => !isSkipped(i));
-  const unchecked = keep.filter((i) => !i.sure && !i.picked).length;
+  const toUpdate = keep.filter((i) => matches.get(i.id)?.owned).length;
+  const toAdd = keep.length - toUpdate;
+  const unchecked = keep.filter((i) => !i.sure && !i.picked && !matches.get(i.id)?.owned).length;
   const field = "bg-cream border border-line rounded-lg px-3 py-2 text-ink text-sm focus:outline-none focus:border-wood";
 
   return (
@@ -927,7 +943,7 @@ function ReviewModal({ queue, games, onUpdate, onFinish, onClose }) {
         <h2 className="font-display text-2xl font-semibold text-ink mb-1">How did you get these?</h2>
         <p className="text-sm text-fade leading-relaxed">
           {queue.length} imported game{queue.length === 1 ? "" : "s"}. Each one has a best guess picked already — the unsure ones are at the top.
-          Tap how you got it, or tick several boxes on the left to set them all at once.
+          Tap how you got it and pick a status (new games start as Backlog), or tick several boxes on the left to set them all at once.
         </p>
       </div>
 
@@ -958,6 +974,15 @@ function ReviewModal({ queue, games, onUpdate, onFinish, onClose }) {
               <SourceChip key={s} source={s} active={false} onClick={() => applyBulk(s)} />
             ))}
             <span className="mx-1 h-4 w-px bg-line" />
+            <select
+              value=""
+              onChange={(e) => e.target.value && statusBulk(e.target.value)}
+              aria-label="Set the status of the ticked games"
+              className="text-xs font-semibold bg-cream border border-line rounded-full pl-2 pr-1 py-1 text-fade focus:outline-none focus:border-wood"
+            >
+              <option value="">Status…</option>
+              {Object.entries(STATUSES).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+            </select>
             <button type="button" onClick={() => skipBulk(true)} className="text-xs font-semibold px-2.5 py-1 rounded-full border border-line text-fade hover:text-clay hover:border-clay/40">
               Skip
             </button>
@@ -1008,6 +1033,7 @@ function ReviewModal({ queue, games, onUpdate, onFinish, onClose }) {
                       onPick={pick}
                       onSelect={toggle}
                       onSkip={skip}
+                      onStatus={setStatus}
                     />
                   ))}
                 </div>
@@ -1025,8 +1051,10 @@ function ReviewModal({ queue, games, onUpdate, onFinish, onClose }) {
         <button onClick={onClose} className="px-4 py-2 rounded-lg text-sm font-semibold text-fade hover:bg-line/50 hover:text-ink transition-colors">
           Finish Later
         </button>
-        <button onClick={() => onFinish(keep)} className="px-4 py-2 rounded-lg text-sm font-semibold bg-wood hover:bg-wood-dark text-cream transition-colors">
-          {keep.length > 0 ? `Add ${keep.length} Game${keep.length === 1 ? "" : "s"}` : "Done — Add Nothing"}
+        <button onClick={onFinish} className="px-4 py-2 rounded-lg text-sm font-semibold bg-wood hover:bg-wood-dark text-cream transition-colors">
+          {keep.length === 0
+            ? "Done — Nothing to Add"
+            : [toAdd > 0 && `Add ${toAdd} Game${toAdd === 1 ? "" : "s"}`, toUpdate > 0 && `Update ${toUpdate}`].filter(Boolean).join(" · ")}
         </button>
       </div>
     </Modal>
@@ -2075,13 +2103,15 @@ export default function App() {
     setReviewQueue((q) => q.map((i) => (ids.has(i.id) ? fn(i) : i)));
   }, []);
 
-  const finishReview = (keep) => {
-    const added = keep.map(reviewToGame);
-    if (added.length > 0) setGames((gs) => [...gs, ...added]);
-    const skipped = reviewQueue.length - keep.length;
+  const finishReview = () => {
+    const { games: next, added, updated, skipped } = applyReview(reviewQueue, games);
+    setGames(next);
     setReviewQueue([]);
     setModal(null);
-    toast(`Added ${added.length} game${added.length === 1 ? "" : "s"}${skipped > 0 ? `, skipped ${skipped}` : ""}.`, "success");
+    const parts = [`Added ${added} game${added === 1 ? "" : "s"}`];
+    if (updated > 0) parts.push(`updated ${updated}`);
+    if (skipped > 0) parts.push(`skipped ${skipped}`);
+    toast(`${parts.join(", ")}.`, "success");
   };
 
   /* ---- derived lists ---- */

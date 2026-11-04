@@ -251,6 +251,8 @@ export function sanitizeReviewItem(raw) {
   if (typeof raw.dateAdded === "string" && /^\d{4}-\d{2}-\d{2}$/.test(raw.dateAdded)) item.dateAdded = raw.dateAdded;
   if (typeof raw.skip === "boolean") item.skip = raw.skip;
   if (raw.picked === true) item.picked = true;
+  // Only set when chosen, so updating a game already in the library keeps its status
+  if (STATUSES[raw.status]) item.status = raw.status;
   return item;
 }
 
@@ -320,12 +322,43 @@ export function reviewToGame(item) {
     title: item.title,
     platform: item.platform,
     source: item.source,
-    status: "backlog",
+    status: item.status ?? "backlog",
     dateAdded: item.dateAdded ?? todayISO(),
   };
   if (item.hoursPlayed !== undefined) g.hoursPlayed = item.hoursPlayed;
   if (item.notes) g.notes = item.notes;
   return g;
+}
+
+// Finish a review: new games are added, and a queued game that is already in
+// the library (same platform and title) updates that entry instead of being
+// added twice. Queued items are skipped by default only when already owned.
+export function applyReview(queue, games) {
+  const matches = matchReview(queue, games);
+  const updates = new Map();
+  const added = [];
+  let skipped = 0;
+  for (const item of queue) {
+    const owned = matches.get(item.id)?.owned;
+    if (item.skip ?? !!owned) {
+      skipped++;
+      continue;
+    }
+    if (owned) updates.set(owned.id, item);
+    else added.push(reviewToGame(item));
+  }
+  const next = games.map((g) => {
+    const item = updates.get(g.id);
+    if (!item) return g;
+    const u = { ...g, source: item.source };
+    if (item.status) u.status = item.status;
+    // Completion dates are unknown for imported games; don't invent one
+    if (u.status !== "completed") delete u.completedDate;
+    if (item.hoursPlayed !== undefined && !(g.hoursPlayed >= item.hoursPlayed)) u.hoursPlayed = item.hoursPlayed;
+    if (!isSubDependent(u)) delete u.leavingSoon;
+    return u;
+  });
+  return { games: [...next, ...added], added: added.length, updated: updates.size, skipped };
 }
 
 // Global keyboard shortcuts: Esc closes, "/" focuses search, N adds a game.

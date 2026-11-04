@@ -59,4 +59,4 @@ A store sweep (e.g. reading your account pages) can hand games over as a review 
 }
 ```
 
-`sure: false` items are listed first for you to check. Games already in the library (same platform and title) are skipped unless you keep them. The queue is saved on the device until you press **Add**.
+`sure: false` items are listed first for you to check. Each game also gets a status (new games start as Backlog; tick several to set them together). Games already in the library (same platform and title) are never added twice: they are left as they are, or updated in place if you change how you got them or their status. An item may carry an optional `"status"`. The queue is saved on the device until you press **Add**.
