@@ -868,6 +868,7 @@ const ReviewRow = memo(function ReviewRow({ item, skipped, selected, match, onPi
 
 function ReviewModal({ queue, games, onUpdate, onFinish, onClose }) {
   const [selected, setSelected] = useState(() => new Set());
+  const [done, setDone] = useState("");
   const [find, setFind] = useState("");
   const [platform, setPlatform] = useState(null);
   const matches = useMemo(() => matchReview(queue, games), [queue, games]);
@@ -931,10 +932,21 @@ function ReviewModal({ queue, games, onUpdate, onFinish, onClose }) {
     setSelected(new Set());
   };
 
-  const keep = queue.filter((i) => !isSkipped(i));
+  // The finish button acts on what the user is looking at: the ticked games,
+  // else the platform / search filter, else everything. The rest stay queued.
+  const scopeName = selected.size > 0 ? "Ticked" : platform ?? (norm(find) ? "Shown" : "");
+  const scope = selected.size > 0 ? selectedItems : visible;
+  const keep = scope.filter((i) => !isSkipped(i));
   const toUpdate = keep.filter((i) => matches.get(i.id)?.owned).length;
   const toAdd = keep.length - toUpdate;
   const unchecked = keep.filter((i) => !i.sure && !i.picked && !matches.get(i.id)?.owned).length;
+  const finish = () => {
+    setDone(onFinish(new Set(scope.map((i) => i.id))));
+    setSelected(new Set());
+    setPlatform(null);
+    setFind("");
+  };
+  const gamesLabel = (k) => `${scopeName ? `${scopeName} ` : ""}Game${k === 1 ? "" : "s"}`;
   const field = "bg-cream border border-line rounded-lg px-3 py-2 text-ink text-sm focus:outline-none focus:border-wood";
 
   return (
@@ -1045,16 +1057,23 @@ function ReviewModal({ queue, games, onUpdate, onFinish, onClose }) {
       </div>
 
       <div className="sticky bottom-0 bg-cream/95 backdrop-blur-sm border-t border-line px-4 sm:px-6 py-3 rounded-b-2xl flex flex-wrap items-center justify-end gap-2">
-        {unchecked > 0 && (
-          <span className="text-xs text-fade mr-auto">{unchecked} not checked yet — they'll be added with the guess shown.</span>
-        )}
+        <span className="text-xs text-fade mr-auto">
+          {done && !scopeName && <strong className="text-sage">{done} </strong>}
+          {scopeName && scope.length < queue.length && (
+            <>
+              {selected.size > 0 ? "Only the ticked games" : platform ? `Only the ${platform} games` : "Only the games shown"} —{" "}
+              {queue.length - scope.length === 1 ? "the other one stays" : `the other ${queue.length - scope.length} stay`} here for later.{" "}
+            </>
+          )}
+          {unchecked > 0 && <>{unchecked} not checked yet — they'll be added with the guess shown.</>}
+        </span>
         <button onClick={onClose} className="px-4 py-2 rounded-lg text-sm font-semibold text-fade hover:bg-line/50 hover:text-ink transition-colors">
           Finish Later
         </button>
-        <button onClick={onFinish} className="px-4 py-2 rounded-lg text-sm font-semibold bg-wood hover:bg-wood-dark text-cream transition-colors">
+        <button onClick={finish} disabled={scope.length === 0} className="px-4 py-2 rounded-lg text-sm font-semibold bg-wood hover:bg-wood-dark disabled:opacity-40 text-cream transition-colors">
           {keep.length === 0
             ? "Done — Nothing to Add"
-            : [toAdd > 0 && `Add ${toAdd} Game${toAdd === 1 ? "" : "s"}`, toUpdate > 0 && `Update ${toUpdate}`].filter(Boolean).join(" · ")}
+            : [toAdd > 0 && `Add ${toAdd} ${gamesLabel(toAdd)}`, toUpdate > 0 && `Update ${toUpdate}`].filter(Boolean).join(" · ")}
         </button>
       </div>
     </Modal>
@@ -2103,15 +2122,24 @@ export default function App() {
     setReviewQueue((q) => q.map((i) => (ids.has(i.id) ? fn(i) : i)));
   }, []);
 
-  const finishReview = () => {
-    const { games: next, added, updated, skipped } = applyReview(reviewQueue, games);
+  // `ids`: the queued games to finish now; the rest stay for a later pass
+  const finishReview = (ids) => {
+    const done = reviewQueue.filter((i) => ids.has(i.id));
+    const left = reviewQueue.length - done.length;
+    const { games: next, added, updated, skipped } = applyReview(done, games);
     setGames(next);
-    setReviewQueue([]);
-    setModal(null);
+    setReviewQueue((q) => q.filter((i) => !ids.has(i.id)));
     const parts = [`Added ${added} game${added === 1 ? "" : "s"}`];
     if (updated > 0) parts.push(`updated ${updated}`);
     if (skipped > 0) parts.push(`skipped ${skipped}`);
-    toast(`${parts.join(", ")}.`, "success");
+    const msg = `${parts.join(", ")}.`;
+    // Still open with games left: the form shows the result itself, since a
+    // toast would sit over its buttons on a phone
+    if (left === 0) {
+      setModal(null);
+      toast(msg, "success");
+    }
+    return msg;
   };
 
   /* ---- derived lists ---- */
